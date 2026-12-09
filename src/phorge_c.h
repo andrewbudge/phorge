@@ -49,16 +49,36 @@ typedef struct {
 /* Human-readable detail for the most recent failure, valid until next call. */
 const char *phorge_last_error(void);
 
-/* Transparent text input: plain files use getline(); gzip files use zlib.
-   text_input_open() sniffs the gzip magic bytes. */
+/* Transparent text input: plain, gzip and zstd streams are all decompressed
+   on the fly. text_input_open() / text_input_stdin() sniff the compression
+   from the leading magic bytes (gzip: 1f 8b, zstd: 28 b5 2f fd, plus zstd
+   skippable frames); anything else is treated as plain text. */
+typedef enum {
+    TEXT_INPUT_PLAIN = 0,
+    TEXT_INPUT_GZIP,
+    TEXT_INPUT_ZSTD
+} TextInputKind;
+
 typedef struct {
-    void *stream;   /* FILE* or gzFile; opaque to callers */
-    int use_zlib;
+    void *stream;   /* FILE*, or an opaque gzip/zstd decoder state */
+    TextInputKind kind;
+    /* Sniffed leading bytes not yet consumed, for the plain path only:
+       compressed streams get them fed to their decoder instead. */
+    unsigned char pending[4];
+    size_t pending_len;
+    size_t pending_pos;
+    /* Decompressed/raw bytes fetched from the source but not yet handed to
+       a caller (a chunk usually spans several lines). Allocated lazily. */
+    unsigned char *hold;
+    size_t hold_len;
+    size_t hold_pos;
+    size_t hold_cap;
+    int error;      /* set when a read fails; see text_input_error() */
 } TextInput;
 
 /* 0 on success, -1 on failure (see phorge_last_error). */
 int text_input_open(const char *path, TextInput *in);
-/* Wraps stdin with zlib, which transparently accepts plain or gzip data. */
+/* Sniffs stdin the same way, accepting plain, gzip or zstd data. */
 int text_input_stdin(TextInput *in);
 /* getline()-compatible: returns line length including '\n', or -1. */
 ssize_t text_input_read_line(TextInput *in, char **line, size_t *cap);

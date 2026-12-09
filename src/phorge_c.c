@@ -12,6 +12,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <zstd.h>
 
 static char error_buf[1024];
 
@@ -149,9 +150,320 @@ static int line_buf_reserve(char **buf, size_t *cap, size_t need) {
     return 0;
 }
 
-int text_input_open(const char *path, TextInput *in) {
+/* ------------------------- compressed stream readers ---------------------- */
+/* Both readers own the underlying FILE*, are fed any sniffed prefix bytes,
+   and deliver decompressed bytes through a read_chunk()-style call:
+   >0 bytes read, 0 at clean end of stream, -1 on error (message in
+   phorge_last_error()). Concatenated gzip members / zstd frames are decoded
+   as one logical stream; a stream that ends mid-frame/member is an error. */
+
+typedef struct {
+    FILE *file;
+    z_stream zs;
+    unsigned char inbuf[65536];
+    unsigned char outbuf[65536];
+    size_t out_pos;
+    size_t out_size;
+    int eof;    /* underlying file reached EOF */
+    int ended;  /* last member finished cleanly (Z_STREAM_END) */
+} GzipInput;
+
+typedef struct {
+    FILE *file;
+    ZSTD_DStream *dstream;
+    unsigned char *inbuf;
+    size_t in_cap;
+    unsigned char *outbuf;
+    size_t out_cap;
+    ZSTD_inBuffer in;
+    ZSTD_outBuffer out;
+    size_t out_len; /* valid bytes in outbuf from the last decompress call */
+    int eof;
+    int ended;  /* last frame finished cleanly (decompressStream == 0) */
+} ZstdInput;
+
+static int is_gzip_magic(const unsigned char *m, size_t n) {
+    return n >= 2 && m[0] == 0x1f && m[1] == 0x8b;
+}
+
+static int is_zstd_magic(const unsigned char *m, size_t n) {
+    if (n < 4) return 0;
+    if (m[0] == 0x28 && m[1] == 0xb5 && m[2] == 0x2f && m[3] == 0xfd) return 1;
+    /* Skippable frames: little-endian magic 0x184D2A50..0x184D2A5F. */
+    return m[0] >= 0x50 && m[0] <= 0x5f && m[1] == 0x2a && m[2] == 0x4d && m[3] == 0x18;
+}
+
+/* Append more raw input after any unconsumed bytes. 1 = data available,
+   0 = EOF, -1 = read error. */
+static int gzip_fill(GzipInput *g) {
+    size_t remaining = g->zs.avail_in;
+    if (remaining >= sizeof(g->inbuf)) return 1;
+    if (remaining > 0 && g->zs.next_in != g->inbuf)
+        memmove(g->inbuf, g->zs.next_in, remaining);
+    g->zs.next_in = g->inbuf;
+    size_t n = fread(g->inbuf + remaining, 1, sizeof(g->inbuf) - remaining, g->file);
+    if (n == 0) {
+        if (ferror(g->file)) {
+            set_error("Error reading file: %s", strerror(errno));
+            return -1;
+        }
+        g->eof = 1;
+        g->zs.avail_in = (uInt)remaining;
+        return 0;
+    }
+    g->zs.avail_in = (uInt)(remaining + n);
+    return 1;
+}
+
+static GzipInput *gzip_input_new(FILE *f, const unsigned char *prefix, size_t prefix_len) {
+    GzipInput *g = calloc(1, sizeof(*g));
+    if (!g) {
+        set_error("out of memory");
+        return NULL;
+    }
+    g->file = f;
+    if (prefix_len > 0) {
+        memcpy(g->inbuf, prefix, prefix_len);
+        g->zs.next_in = g->inbuf;
+        g->zs.avail_in = (uInt)prefix_len;
+    }
+    int ret = inflateInit2(&g->zs, 15 + 16); /* gzip wrapper only */
+    if (ret != Z_OK) {
+        set_error("Error reading file: %s", g->zs.msg && *g->zs.msg ? g->zs.msg : "gzip error");
+        free(g);
+        return NULL;
+    }
+    return g;
+}
+
+static ssize_t gzip_input_read(GzipInput *g, char *dst, size_t cap) {
+    size_t filled = 0;
+    while (filled < cap) {
+        if (g->out_pos < g->out_size) {
+            size_t avail = g->out_size - g->out_pos;
+            size_t want = cap - filled;
+            size_t take = avail < want ? avail : want;
+            memcpy(dst + filled, g->outbuf + g->out_pos, take);
+            g->out_pos += take;
+            filled += take;
+            continue;
+        }
+        if (g->ended) {
+            /* Member finished: start the next one if more input exists. */
+            if (g->zs.avail_in == 0) {
+                if (g->eof) break;
+                int fr = gzip_fill(g);
+                if (fr < 0) return -1;
+                if (fr == 0) break;
+            }
+            unsigned char *next_in = g->zs.next_in;
+            uInt avail_in = g->zs.avail_in;
+            inflateReset(&g->zs);
+            g->zs.next_in = next_in;
+            g->zs.avail_in = avail_in;
+            g->ended = 0;
+        }
+        if (g->zs.avail_in == 0) {
+            if (g->eof) break;
+            int fr = gzip_fill(g);
+            if (fr < 0) return -1;
+            if (fr == 0) break;
+        }
+        uInt avail_before = g->zs.avail_in;
+        g->zs.next_out = g->outbuf;
+        g->zs.avail_out = (uInt)sizeof(g->outbuf);
+        int ret = inflate(&g->zs, Z_NO_FLUSH);
+        g->out_pos = 0;
+        g->out_size = sizeof(g->outbuf) - g->zs.avail_out;
+        if (ret == Z_STREAM_END) {
+            g->ended = 1;
+            continue;
+        }
+        if (ret != Z_OK && ret != Z_BUF_ERROR) {
+            set_error("Error reading file: %s",
+                      g->zs.msg && *g->zs.msg ? g->zs.msg : "gzip error");
+            return -1;
+        }
+        if (g->out_size == 0 && g->zs.avail_in == avail_before) {
+            /* No progress with the buffered input: fetch more (this also
+               covers Z_BUF_ERROR on a partial header at a buffer boundary). */
+            int fr = gzip_fill(g);
+            if (fr < 0) return -1;
+            if (fr == 0) break;
+            if (g->zs.avail_in == avail_before) {
+                set_error("Error reading file: gzip error");
+                return -1;
+            }
+        }
+    }
+    if (g->eof && !g->ended && g->out_pos >= g->out_size) {
+        set_error("Error reading file: truncated gzip stream");
+        return -1;
+    }
+    return (ssize_t)filled;
+}
+
+static void zstd_input_free(ZstdInput *z) {
+    if (!z) return;
+    ZSTD_freeDStream(z->dstream);
+    free(z->inbuf);
+    free(z->outbuf);
+    free(z);
+}
+
+static ZstdInput *zstd_input_new(FILE *f, const unsigned char *prefix, size_t prefix_len) {
+    ZstdInput *z = calloc(1, sizeof(*z));
+    if (!z) {
+        set_error("out of memory");
+        return NULL;
+    }
+    z->file = f;
+    z->in_cap = ZSTD_DStreamInSize();
+    z->out_cap = ZSTD_DStreamOutSize();
+    z->inbuf = malloc(z->in_cap);
+    z->outbuf = malloc(z->out_cap);
+    z->dstream = ZSTD_createDStream();
+    if (!z->inbuf || !z->outbuf || !z->dstream) {
+        set_error("out of memory");
+        zstd_input_free(z);
+        return NULL;
+    }
+    size_t ret = ZSTD_initDStream(z->dstream);
+    if (ZSTD_isError(ret)) {
+        set_error("Error reading file: %s", ZSTD_getErrorName(ret));
+        zstd_input_free(z);
+        return NULL;
+    }
+    if (prefix_len > 0) memcpy(z->inbuf, prefix, prefix_len);
+    z->in.src = z->inbuf;
+    z->in.size = prefix_len;
+    z->in.pos = 0;
+    z->out.dst = z->outbuf;
+    z->out.size = z->out_cap;
+    z->out.pos = 0;
+    return z;
+}
+
+/* Append more raw input after any unconsumed bytes. 1 = data available,
+   0 = EOF, -1 = read error. */
+static int zstd_fill(ZstdInput *z) {
+    size_t remaining = z->in.size - z->in.pos;
+    if (remaining >= z->in_cap) return 1;
+    if (remaining > 0) memmove(z->inbuf, z->in.src + z->in.pos, remaining);
+    z->in.src = z->inbuf;
+    z->in.pos = 0;
+    z->in.size = remaining;
+    size_t n = fread(z->inbuf + remaining, 1, z->in_cap - remaining, z->file);
+    if (n == 0) {
+        if (ferror(z->file)) {
+            set_error("Error reading file: %s", strerror(errno));
+            return -1;
+        }
+        z->eof = 1;
+        return 0;
+    }
+    z->in.size = remaining + n;
+    return 1;
+}
+
+static ssize_t zstd_input_read(ZstdInput *z, char *dst, size_t cap) {
+    size_t filled = 0;
+    while (filled < cap) {
+        if (z->out.pos < z->out_len) {
+            size_t avail = z->out_len - z->out.pos;
+            size_t want = cap - filled;
+            size_t take = avail < want ? avail : want;
+            memcpy(dst + filled, z->outbuf + z->out.pos, take);
+            z->out.pos += take;
+            filled += take;
+            continue;
+        }
+        if (z->in.pos >= z->in.size) {
+            if (z->eof) break;
+            int fr = zstd_fill(z);
+            if (fr < 0) return -1;
+            if (fr == 0) break;
+            continue;
+        }
+        size_t in_before = z->in.pos;
+        z->out.pos = 0;
+        z->out.size = z->out_cap;
+        z->out_len = 0;
+        size_t ret = ZSTD_decompressStream(z->dstream, &z->out, &z->in);
+        if (ZSTD_isError(ret)) {
+            set_error("Error reading file: %s", ZSTD_getErrorName(ret));
+            return -1;
+        }
+        z->out_len = z->out.pos;
+        z->out.pos = 0; /* out.pos doubles as the drain cursor into outbuf */
+        z->ended = (ret == 0);
+        if (z->in.pos == in_before && z->out_len == 0 && ret != 0) {
+            /* Partial header/block at a buffer boundary: append more input
+               behind the unconsumed remainder and retry. */
+            size_t buffered = z->in.size - z->in.pos;
+            int fr = zstd_fill(z);
+            if (fr < 0) return -1;
+            if (fr == 0) break;
+            if (z->in.size - z->in.pos <= buffered) {
+                set_error("Error reading file: zstd error");
+                return -1;
+            }
+        }
+    }
+    if (z->eof && !z->ended && z->out.pos >= z->out_len) {
+        set_error("Error reading file: truncated zstd stream");
+        return -1;
+    }
+    return (ssize_t)filled;
+}
+
+static void text_input_init(TextInput *in) {
     in->stream = NULL;
-    in->use_zlib = 0;
+    in->kind = TEXT_INPUT_PLAIN;
+    in->pending[0] = '\0';
+    in->pending_len = 0;
+    in->pending_pos = 0;
+    in->hold = NULL;
+    in->hold_len = 0;
+    in->hold_pos = 0;
+    in->hold_cap = 0;
+    in->error = 0;
+}
+
+/* Choose plain/gzip/zstd from sniffed magic and wrap the FILE*. The prefix
+   bytes are handed to the decoder (or kept pending for plain input) so no
+   seeking or reopening is needed. */
+static int text_input_wrap(FILE *f, const unsigned char *magic, size_t magic_len, TextInput *in) {
+    if (is_zstd_magic(magic, magic_len)) {
+        ZstdInput *z = zstd_input_new(f, magic, magic_len);
+        if (!z) {
+            fclose(f);
+            return -1;
+        }
+        in->stream = z;
+        in->kind = TEXT_INPUT_ZSTD;
+        return 0;
+    }
+    if (is_gzip_magic(magic, magic_len)) {
+        GzipInput *g = gzip_input_new(f, magic, magic_len);
+        if (!g) {
+            fclose(f);
+            return -1;
+        }
+        in->stream = g;
+        in->kind = TEXT_INPUT_GZIP;
+        return 0;
+    }
+    if (magic_len > 0) memcpy(in->pending, magic, magic_len);
+    in->pending_len = magic_len;
+    in->pending_pos = 0;
+    in->stream = f;
+    in->kind = TEXT_INPUT_PLAIN;
+    return 0;
+}
+
+int text_input_open(const char *path, TextInput *in) {
+    text_input_init(in);
 
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -159,115 +471,153 @@ int text_input_open(const char *path, TextInput *in) {
         return -1;
     }
 
-    unsigned char magic[2];
+    unsigned char magic[4];
     size_t n = fread(magic, 1, sizeof(magic), f);
-    if (n == 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+    if (ferror(f)) {
+        set_error("Error reading file: %s", strerror(errno));
         fclose(f);
-        gzFile gz = gzopen(path, "rb");
-        if (!gz) {
-            set_error("Could not open %s: %s", path, strerror(errno));
-            return -1;
-        }
-        in->stream = gz;
-        in->use_zlib = 1;
-        return 0;
+        return -1;
     }
-
-    /* Put the sniffed bytes back so the plain-file path is byte-identical. */
-    if (n > 0 && fseek(f, 0, SEEK_SET) != 0) {
-        for (size_t i = n; i > 0; i--) {
-            if (ungetc(magic[i - 1], f) == EOF) {
-                set_error("Error reading file: %s", strerror(errno));
-                fclose(f);
-                return -1;
-            }
-        }
-        clearerr(f);
-    }
-    in->stream = f;
-    return 0;
+    return text_input_wrap(f, magic, n, in);
 }
 
 int text_input_stdin(TextInput *in) {
+    text_input_init(in);
+
     int fd = dup(STDIN_FILENO);
     if (fd < 0) {
         set_error("Could not read stdin: %s", strerror(errno));
         return -1;
     }
-    gzFile gz = gzdopen(fd, "rb");
-    if (!gz) {
+    FILE *f = fdopen(fd, "rb");
+    if (!f) {
         set_error("Could not read stdin: %s", strerror(errno));
         close(fd);
         return -1;
     }
-    /* gzdopen() accepts both plain and gzip streams without sniffing. */
-    in->stream = gz;
-    in->use_zlib = 1;
-    return 0;
+    unsigned char magic[4];
+    size_t n = fread(magic, 1, sizeof(magic), f);
+    if (ferror(f)) {
+        set_error("Could not read stdin: %s", strerror(errno));
+        fclose(f);
+        return -1;
+    }
+    return text_input_wrap(f, magic, n, in);
+}
+
+static ssize_t text_input_read_chunk(TextInput *in, char *dst, size_t cap) {
+    if (in->kind == TEXT_INPUT_PLAIN) {
+        FILE *f = (FILE *)in->stream;
+        if (in->pending_pos < in->pending_len) {
+            size_t avail = in->pending_len - in->pending_pos;
+            size_t take = avail < cap ? avail : cap;
+            memcpy(dst, in->pending + in->pending_pos, take);
+            in->pending_pos += take;
+            return (ssize_t)take;
+        }
+        size_t n = fread(dst, 1, cap, f);
+        if (n == 0 && ferror(f)) {
+            in->error = 1;
+            set_error("Error reading file: %s", strerror(errno));
+            return -1;
+        }
+        return (ssize_t)n;
+    }
+    ssize_t n;
+    if (in->kind == TEXT_INPUT_GZIP)
+        n = gzip_input_read((GzipInput *)in->stream, dst, cap);
+    else
+        n = zstd_input_read((ZstdInput *)in->stream, dst, cap);
+    if (n < 0) in->error = 1;
+    return n;
 }
 
 ssize_t text_input_read_line(TextInput *in, char **line, size_t *cap) {
-    if (!in->use_zlib) return getline(line, cap, (FILE *)in->stream);
-
-    gzFile gz = (gzFile)in->stream;
     size_t len = 0;
     if (line_buf_reserve(line, cap, 1) != 0) {
+        in->error = 1;
         set_error("out of memory");
         return -1;
     }
     (*line)[0] = '\0';
 
-    for (;;) {
-        size_t avail = *cap - len;
-        if (avail > (size_t)INT_MAX) avail = (size_t)INT_MAX;
-        char *dest = *line + len;
-        char *got = gzgets(gz, dest, (int)avail);
-        if (!got) {
-            int errnum;
-            const char *msg = gzerror(gz, &errnum);
-            if (gzeof(gz) && (errnum == Z_OK || errnum == Z_STREAM_END)) {
-                return len ? (ssize_t)len : -1;
-            }
-            set_error("Error reading file: %s", msg && *msg ? msg : "gzip error");
-            return -1;
-        }
-
-        size_t n = strlen(dest);
-        len += n;
-        if (n && dest[n - 1] == '\n') break;
-        if (gzeof(gz)) {
-            if (text_input_error(in)) {
-                set_error("Error reading file: truncated gzip stream");
-                return -1;
-            }
-            return len ? (ssize_t)len : -1;
-        }
-        if (n + 1 < avail) {
-            /* gzgets() stopped early without a newline: only a NUL can do that. */
-            set_error("Error reading file: NUL byte in input");
-            return -1;
-        }
-        if (line_buf_reserve(line, cap, len + 2) != 0) {
+    if (!in->hold) {
+        in->hold_cap = 32768;
+        in->hold = malloc(in->hold_cap);
+        if (!in->hold) {
+            in->error = 1;
             set_error("out of memory");
             return -1;
         }
+        in->hold_len = 0;
+        in->hold_pos = 0;
     }
-    return (ssize_t)len;
+
+    for (;;) {
+        if (in->hold_pos >= in->hold_len) {
+            /* A chunk usually spans several lines; keep the remainder for
+               the next call instead of discarding it. */
+            ssize_t n = text_input_read_chunk(in, (char *)in->hold, in->hold_cap);
+            if (n < 0) return -1;
+            if (n == 0) break;
+            in->hold_len = (size_t)n;
+            in->hold_pos = 0;
+        }
+
+        const unsigned char *chunk = in->hold + in->hold_pos;
+        size_t avail = in->hold_len - in->hold_pos;
+        const unsigned char *nl = memchr(chunk, '\n', avail);
+        size_t segment = nl ? (size_t)(nl - chunk) + 1 : avail;
+        if (in->kind != TEXT_INPUT_PLAIN && memchr(chunk, '\0', segment)) {
+            /* Compressed text feeds C-string parsers; a NUL would silently
+               truncate the line (the old gzgets() path rejected these). */
+            in->error = 1;
+            set_error("Error reading file: NUL byte in input");
+            return -1;
+        }
+        if (line_buf_reserve(line, cap, len + segment + 1) != 0) {
+            in->error = 1;
+            set_error("out of memory");
+            return -1;
+        }
+        memcpy(*line + len, chunk, segment);
+        len += segment;
+        (*line)[len] = '\0';
+        in->hold_pos += segment;
+        if (nl) break;
+    }
+    return len ? (ssize_t)len : -1;
 }
 
 int text_input_error(TextInput *in) {
+    if (in->error) return 1;
     if (!in->stream) return 0;
-    if (!in->use_zlib) return ferror((FILE *)in->stream) != 0;
-    int errnum;
-    gzerror((gzFile)in->stream, &errnum);
-    return errnum != Z_OK && errnum != Z_STREAM_END;
+    if (in->kind == TEXT_INPUT_PLAIN) return ferror((FILE *)in->stream) != 0;
+    return 0;
 }
 
 void text_input_close(TextInput *in) {
+    free(in->hold);
+    in->hold = NULL;
+    in->hold_len = 0;
+    in->hold_pos = 0;
+    in->hold_cap = 0;
     if (!in->stream) return;
-    if (in->use_zlib) gzclose((gzFile)in->stream);
-    else fclose((FILE *)in->stream);
+    if (in->kind == TEXT_INPUT_GZIP) {
+        GzipInput *g = (GzipInput *)in->stream;
+        inflateEnd(&g->zs);
+        fclose(g->file);
+        free(g);
+    } else if (in->kind == TEXT_INPUT_ZSTD) {
+        ZstdInput *z = (ZstdInput *)in->stream;
+        fclose(z->file);
+        zstd_input_free(z);
+    } else {
+        fclose((FILE *)in->stream);
+    }
     in->stream = NULL;
+    in->pending_len = 0;
+    in->pending_pos = 0;
 }
 
 /* ------------------------------- FASTA ---------------------------------- */
@@ -352,7 +702,7 @@ int parse_fasta(const char *filename, int validate_equal, SequenceList *out, siz
         }
     }
     if (text_input_error(&input)) {
-        if (!input.use_zlib) set_error("Error reading file: %s", strerror(errno));
+        if (input.kind == TEXT_INPUT_PLAIN) set_error("Error reading file: %s", strerror(errno));
         goto done;
     }
 
@@ -475,7 +825,7 @@ int load_taxa_list(const char *filename, StringList *out) {
         }
     }
     if (text_input_error(&input)) {
-        if (!input.use_zlib) set_error("Error reading file: %s", strerror(errno));
+        if (input.kind == TEXT_INPUT_PLAIN) set_error("Error reading file: %s", strerror(errno));
         goto done;
     }
     rc = 0;

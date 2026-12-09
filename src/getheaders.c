@@ -101,7 +101,7 @@ int cmd_getheaders(int argc, char **argv) {
             if (!unique || set_insert(&seen, header)) puts(header);
         }
         if (text_input_error(&streams[s])) {
-            if (!streams[s].use_zlib) xdie("Error reading file: %s", strerror(errno));
+            if (streams[s].kind == TEXT_INPUT_PLAIN) xdie("Error reading file: %s", strerror(errno));
             xdie("%s", phorge_last_error());
         }
     }

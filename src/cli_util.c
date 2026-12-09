@@ -108,6 +108,28 @@ void stem_and_ext(const char *path, char **stem, char **ext) {
     }
 }
 
+char *cli_strip_comp_suffix(const char *path) {
+    static const char *const comp_exts[] = {".gz", ".zstd", ".zst"};
+    size_t n = strlen(path);
+    for (size_t i = 0; i < sizeof(comp_exts) / sizeof(*comp_exts); i++) {
+        size_t m = strlen(comp_exts[i]);
+        if (m >= n) continue;
+        bool match = true;
+        for (size_t k = 0; k < m; k++) {
+            if (tolower((unsigned char)path[n - m + k]) != comp_exts[i][k]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            char *out = xstrdup(path);
+            out[n - m] = '\0';
+            return out;
+        }
+    }
+    return xstrdup(path);
+}
+
 const char *basename_of(const char *path) {
     const char *slash = strrchr(path, '/');
     return slash ? slash + 1 : path;

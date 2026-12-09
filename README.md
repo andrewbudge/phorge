@@ -37,7 +37,7 @@ cp phorge-0.8.0-linux-x86_64/bin/phorge ~/.local/bin/
 
 Release assets are built for Linux x86_64, macOS x86_64 and macOS arm64.
 
-From source (requires a C11 compiler, zlib and minizip):
+From source (requires a C11 compiler, zlib, zstd and minizip):
 
 ```bash
 git clone https://github.com/andrewbudge/phorge.git
@@ -68,7 +68,9 @@ conda install -c bioconda mmseqs2 mafft muscle
 ```
 
 All file inputs — FASTA, taxa lists, query TSVs, NEXUS/PHYLIP, and Datasets
-archives — accept gzip-compressed data transparently.
+archives — accept plain, gzip-compressed and zstd-compressed data
+transparently. Compression is detected from the file contents (including on
+stdin), not from the filename, so `.gz` and `.zst` inputs both work.
 
 ## Subcommands
 
@@ -209,7 +211,7 @@ phorge unpack ncbi_dataset.zip -o data/
 
 Collect all FASTA files from an unpacked Datasets directory into one flat
 directory with collision-safe names. `--decompress` writes plain FASTA from
-gzipped inputs.
+gzip- or zstd-compressed inputs.
 
 ```bash
 phorge harvest data/ -o data/fasta --decompress

@@ -140,17 +140,21 @@ static size_t split_fields(char *line, char ***out) {
 }
 
 static void read_lines(const char *path, StringList *lines) {
-    FILE *f = fopen(path, "rb");
-    if (!f) xdie("Error: could not open '%s': %s", path, strerror(errno));
+    TextInput input;
+    if (text_input_open(path, &input) != 0)
+        xdie("Error: could not open '%s': %s", path, phorge_last_error());
     char *buf = NULL;
     size_t cap = 0;
     ssize_t n;
-    while ((n = getline(&buf, &cap, f)) != -1) {
+    while ((n = text_input_read_line(&input, &buf, &cap)) != -1) {
         while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
         strings_push(lines, xstrdup(buf));
     }
+    if (text_input_error(&input))
+        xdie("Error: could not read '%s': %s", path,
+             input.kind == TEXT_INPUT_PLAIN ? strerror(errno) : phorge_last_error());
     free(buf);
-    fclose(f);
+    text_input_close(&input);
     if (lines->len == 0) xdie("Error: '%s' is empty", path);
 }
 

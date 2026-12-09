@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L
-LDLIBS = -lm -lminizip -lz
+LDLIBS = -lm -lminizip -lz -lzstd
 RUSTC ?= rustc
 RUSTFLAGS ?= -O --edition 2024
 VALGRIND ?= valgrind

@@ -145,11 +145,17 @@ static char *dir_name(const char *path) {
 }
 
 static bool has_fasta_ext(const char *name) {
-    const char *dot = strrchr(name, '.');
-    if (!dot) return false;
-    const char *ext = dot + 1;
-    return !strcmp(ext, "fasta") || !strcmp(ext, "fa") ||
-           !strcmp(ext, "fna") || !strcmp(ext, "fas");
+    /* FASTA names may carry a .gz/.zst/.zstd compression suffix. */
+    char *stripped = cli_strip_comp_suffix(name);
+    const char *dot = strrchr(stripped, '.');
+    bool ok = false;
+    if (dot) {
+        const char *ext = dot + 1;
+        ok = !strcmp(ext, "fasta") || !strcmp(ext, "fa") ||
+             !strcmp(ext, "fna") || !strcmp(ext, "fas");
+    }
+    free(stripped);
+    return ok;
 }
 
 static void dir_files(const char *dir, StringList *out) {
@@ -225,7 +231,9 @@ static size_t pool_references(const char *reference, const PtrList *refs, const 
         collect_targets(refs, &files);
         for (size_t i = 0; i < files.len; i++) {
             char *stem, *ext;
-            stem_and_ext(files.data[i], &stem, &ext);
+            char *stripped = cli_strip_comp_suffix(files.data[i]);
+            stem_and_ext(stripped, &stem, &ext);
+            free(stripped);
             char *gene = replace_spaces(stem);
             SequenceList seqs = {0};
             if (parse_fasta(files.data[i], false, &seqs, NULL) != 0)
@@ -258,7 +266,9 @@ static void pool_targets(const StringList *files, const char *path,
     for (size_t i = 0; i < files->len; i++) {
         const char *filename = basename_of(files->data[i]);
         char *stem, *ext;
-        stem_and_ext(files->data[i], &stem, &ext);
+        char *stripped = cli_strip_comp_suffix(files->data[i]);
+        stem_and_ext(stripped, &stem, &ext);
+        free(stripped);
         char *organism = replace_spaces(stem);
         SequenceList seqs = {0};
         if (parse_fasta(files->data[i], false, &seqs, NULL) != 0)

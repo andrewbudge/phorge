@@ -17,6 +17,9 @@ const char *next_value(int argc, char **argv, int *i);
 int mkdir_p(const char *path);
 char *cli_join_path(const char *dir, const char *name);
 void stem_and_ext(const char *path, char **stem, char **ext);
+/* Malloc'd copy of path with any trailing .gz/.zst/.zstd suffix removed
+   (case-insensitive); unchanged when there is no such suffix. */
+char *cli_strip_comp_suffix(const char *path);
 const char *basename_of(const char *path);
 
 /* Run a child with stdout/stderr redirected to the given paths (NULL = inherit).

@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <zstd.h>
 
 typedef struct {
     char *out;
@@ -52,14 +53,18 @@ static bool ends_with_ci(const char *s, const char *suffix) {
 }
 
 static bool is_fasta(const char *name) {
-    if (ends_with_ci(name, ".gz")) {
-        size_t n = strlen(name) - 3;
-        char *stem = xmalloc(n + 1);
-        memcpy(stem, name, n);
-        stem[n] = '\0';
-        bool ok = is_fasta(stem);
-        free(stem);
-        return ok;
+    /* Compression suffixes may wrap a FASTA name: .fa.gz, .fa.zst, ... */
+    static const char *const comp_exts[] = {".gz", ".zst", ".zstd"};
+    for (size_t i = 0; i < sizeof(comp_exts) / sizeof(*comp_exts); i++) {
+        if (ends_with_ci(name, comp_exts[i])) {
+            size_t n = strlen(name) - strlen(comp_exts[i]);
+            char *stem = xmalloc(n + 1);
+            memcpy(stem, name, n);
+            stem[n] = '\0';
+            bool ok = is_fasta(stem);
+            free(stem);
+            return ok;
+        }
     }
     static const char *const exts[] = {".fna", ".faa", ".fasta", ".fa", ".ffn", ".fas"};
     for (size_t i = 0; i < sizeof(exts) / sizeof(*exts); i++)
@@ -102,12 +107,17 @@ static void walk(const char *root, const char *rel, const char *skip, PathList *
 static char *output_name(const char *rel, bool decompress) {
     const char *slash = strrchr(rel, '/');
     const char *base = slash ? slash + 1 : rel;
-    if (decompress && ends_with_ci(base, ".gz")) {
-        size_t n = strlen(base) - 3;
-        char *name = xmalloc(n + 1);
-        memcpy(name, base, n);
-        name[n] = '\0';
-        return name;
+    if (decompress) {
+        static const char *const comp_exts[] = {".gz", ".zstd", ".zst"};
+        for (size_t i = 0; i < sizeof(comp_exts) / sizeof(*comp_exts); i++) {
+            if (ends_with_ci(base, comp_exts[i])) {
+                size_t n = strlen(base) - strlen(comp_exts[i]);
+                char *name = xmalloc(n + 1);
+                memcpy(name, base, n);
+                name[n] = '\0';
+                return name;
+            }
+        }
     }
     return xstrdup(base);
 }
@@ -148,7 +158,9 @@ static char *unique_name(Harvested *items, size_t len, const char *rel,
     }
 }
 
-static unsigned long long copy_fasta(const char *src, const char *dst, bool gz, bool force) {
+typedef enum { COPY_PLAIN, COPY_GZIP, COPY_ZSTD } CopyMode;
+
+static unsigned long long copy_fasta(const char *src, const char *dst, CopyMode mode, bool force) {
     if (!force) {
         FILE *existing = fopen(dst, "rb");
         if (existing) {
@@ -161,7 +173,7 @@ static unsigned long long copy_fasta(const char *src, const char *dst, bool gz, 
     unsigned long long total = 0;
     char buf[65536];
 
-    if (gz) {
+    if (mode == COPY_GZIP) {
         gzFile in = gzopen(src, "rb");
         if (!in) {
             fclose(out);
@@ -184,6 +196,86 @@ static unsigned long long copy_fasta(const char *src, const char *dst, bool gz, 
             xdie("Could not read %s: %s", src, msg ? msg : "gzip error");
         }
         gzclose(in);
+    } else if (mode == COPY_ZSTD) {
+        FILE *in = fopen(src, "rb");
+        if (!in) {
+            fclose(out);
+            xdie("Could not open %s: %s", src, strerror(errno));
+        }
+        ZSTD_DStream *ds = ZSTD_createDStream();
+        size_t in_cap = ZSTD_DStreamInSize();
+        unsigned char *inbuf = malloc(in_cap);
+        unsigned char outbuf[65536];
+        if (!ds || !inbuf) xdie("out of memory");
+        size_t init_ret = ZSTD_initDStream(ds);
+        if (ZSTD_isError(init_ret))
+            xdie("Could not read %s: %s", src, ZSTD_getErrorName(init_ret));
+        ZSTD_inBuffer inb = {inbuf, 0, 0};
+        ZSTD_outBuffer outb = {outbuf, sizeof(outbuf), 0};
+        int ended = 0;
+        for (;;) {
+            if (inb.pos >= inb.size) {
+                size_t n = fread(inbuf, 1, in_cap, in);
+                if (n == 0) {
+                    if (ferror(in)) {
+                        fclose(in);
+                        fclose(out);
+                        xdie("Could not read %s: %s", src, strerror(errno));
+                    }
+                    break;
+                }
+                inb.src = inbuf;
+                inb.pos = 0;
+                inb.size = n;
+            }
+            size_t in_before = inb.pos;
+            outb.pos = 0;
+            size_t ret = ZSTD_decompressStream(ds, &outb, &inb);
+            if (ZSTD_isError(ret)) {
+                fclose(in);
+                fclose(out);
+                xdie("Could not read %s: %s", src, ZSTD_getErrorName(ret));
+            }
+            ended = (ret == 0);
+            if (outb.pos > 0 && fwrite(outbuf, 1, outb.pos, out) != outb.pos) {
+                fclose(in);
+                fclose(out);
+                xdie("Could not write %s", dst);
+            }
+            total += outb.pos;
+            if (inb.pos == in_before && outb.pos == 0 && !ended) {
+                /* Partial header at a buffer boundary: keep the unconsumed
+                   remainder and append more input behind it, then retry. */
+                size_t remaining = inb.size - inb.pos;
+                if (remaining >= in_cap) {
+                    fclose(in);
+                    fclose(out);
+                    xdie("Could not read %s: zstd error", src);
+                }
+                memmove(inbuf, inb.src + inb.pos, remaining);
+                size_t n = fread(inbuf + remaining, 1, in_cap - remaining, in);
+                if (n == 0) {
+                    if (ferror(in)) {
+                        fclose(in);
+                        fclose(out);
+                        xdie("Could not read %s: %s", src, strerror(errno));
+                    }
+                    /* EOF with an incomplete frame (ended == 0): handled
+                       by the truncated check after the loop. */
+                    inb.src = inbuf;
+                    inb.pos = 0;
+                    inb.size = remaining;
+                    break;
+                }
+                inb.src = inbuf;
+                inb.pos = 0;
+                inb.size = remaining + n;
+            }
+        }
+        ZSTD_freeDStream(ds);
+        free(inbuf);
+        fclose(in);
+        if (!ended) xdie("Could not read %s: truncated zstd stream", src);
     } else {
         FILE *in = fopen(src, "rb");
         if (!in) {
@@ -248,8 +340,11 @@ int cmd_harvest(int argc, char **argv) {
         free(candidate);
         char *dst = cli_join_path(outdir, name);
         char *src = cli_join_path(root, rel);
-        bool gz = ends_with_ci(rel, ".gz");
-        unsigned long long bytes = copy_fasta(src, dst, gz && decompress, force);
+        CopyMode mode = COPY_PLAIN;
+        if (decompress && ends_with_ci(rel, ".gz")) mode = COPY_GZIP;
+        else if (decompress && (ends_with_ci(rel, ".zst") || ends_with_ci(rel, ".zstd")))
+            mode = COPY_ZSTD;
+        unsigned long long bytes = copy_fasta(src, dst, mode, force);
         free(src);
         items[nitems].out = name;
         items[nitems].rel = xstrdup(rel);

@@ -146,7 +146,7 @@ int cmd_convert(int argc, char **argv) {
     size_t cap = 0;
     ssize_t nread = text_input_read_line(&input_stream, &line, &cap);
     if (nread == -1) {
-        if (text_input_error(&input_stream) && input_stream.use_zlib)
+        if (text_input_error(&input_stream) && input_stream.kind != TEXT_INPUT_PLAIN)
             xdie("Failed to read input: %s", phorge_last_error());
         xdie("empty file");
     }
@@ -168,7 +168,7 @@ int cmd_convert(int argc, char **argv) {
             if (trimmed[0] == ';') break;
             push_from_fields(&seqs, trimmed, 2);
         }
-        if (text_input_error(&input_stream) && input_stream.use_zlib)
+        if (text_input_error(&input_stream) && input_stream.kind != TEXT_INPUT_PLAIN)
             xdie("Failed to read input: %s", phorge_last_error());
         text_input_close(&input_stream);
     } else if (isdigit((unsigned char)first[0])) {
@@ -178,7 +178,7 @@ int cmd_convert(int argc, char **argv) {
             if (!*trimmed) continue;
             push_from_fields(&seqs, trimmed, 2);
         }
-        if (text_input_error(&input_stream) && input_stream.use_zlib)
+        if (text_input_error(&input_stream) && input_stream.kind != TEXT_INPUT_PLAIN)
             xdie("Failed to read input: %s", phorge_last_error());
         text_input_close(&input_stream);
     } else {

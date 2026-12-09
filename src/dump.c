@@ -3,6 +3,7 @@
 #include "cli_help.h"
 #include "cli_util.h"
 #include "dataset.h"
+#include "phorge_c.h"
 #include "version.h"
 
 #include <ctype.h>
@@ -121,12 +122,13 @@ static void parse_ids(const char *raw, StrVec *ids) {
 }
 
 static void read_ids_file(const char *path, StrVec *ids) {
-    FILE *f = fopen(path, "rb");
-    if (!f) xdie("dump: could not read %s: %s", path, strerror(errno));
+    TextInput input;
+    if (text_input_open(path, &input) != 0)
+        xdie("dump: could not read %s: %s", path, phorge_last_error());
     char *line = NULL;
     size_t cap = 0;
     ssize_t len;
-    while ((len = getline(&line, &cap, f)) != -1) {
+    while ((len = text_input_read_line(&input, &line, &cap)) != -1) {
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
         char *s = line;
         while (*s && (*s == ' ' || *s == '\t')) s++;
@@ -135,8 +137,11 @@ static void read_ids_file(const char *path, StrVec *ids) {
         while (end > s && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
         vec_push(ids, xstrdup(s));
     }
+    if (text_input_error(&input))
+        xdie("dump: could not read %s: %s", path,
+             input.kind == TEXT_INPUT_PLAIN ? strerror(errno) : phorge_last_error());
     free(line);
-    fclose(f);
+    text_input_close(&input);
 }
 
 static char *join_ids(const StrVec *ids, size_t start, size_t count) {

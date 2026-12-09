@@ -2,6 +2,7 @@
 
 #include "dataset.h"
 #include "cli_util.h"
+#include "phorge_c.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -172,21 +173,32 @@ bool ds_is_zip(const char *source) {
 }
 
 char *ds_read_text(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+    /* Reads via TextInput so plain, gzip and zstd files are all accepted
+       transparently (sniffed by content, not extension). */
+    TextInput input;
+    if (text_input_open(path, &input) != 0) return NULL;
     size_t cap = 4096, len = 0;
     char *buf = xmalloc(cap);
-    size_t n;
-    while ((n = fread(buf + len, 1, cap - len - 1, f)) > 0) {
-        len += n;
-        if (len + 1 >= cap) {
-            cap *= 2;
+    char *line = NULL;
+    size_t line_cap = 0;
+    ssize_t n;
+    while ((n = text_input_read_line(&input, &line, &line_cap)) != -1) {
+        if (len + (size_t)n + 1 > cap) {
+            while (len + (size_t)n + 1 > cap) cap *= 2;
             char *p = realloc(buf, cap);
             if (!p) xdie("out of memory");
             buf = p;
         }
+        memcpy(buf + len, line, (size_t)n);
+        len += (size_t)n;
     }
-    fclose(f);
+    int failed = text_input_error(&input);
+    free(line);
+    text_input_close(&input);
+    if (failed) {
+        free(buf);
+        return NULL;
+    }
     buf[len] = '\0';
     return buf;
 }
@@ -321,14 +333,21 @@ void ds_load_reports(const char *source, DsMetaList *out) {
     if (!ds_is_zip(source)) {
         char *ncbi = cli_join_path(source, "ncbi_dataset");
         char *data = cli_join_path(ncbi, "data");
+        /* Also accept gzip/zstd-compressed report files on disk. */
+        static const char *const suffixes[] = {"", ".gz", ".zst", ".zstd"};
         for (size_t j = 0; j < sizeof(names) / sizeof(*names); j++) {
-            char *path = cli_join_path(data, names[j]);
-            char *text = ds_read_text(path);
-            if (text) {
-                parse_report_text(text, out);
-                free(text);
+            for (size_t s = 0; s < sizeof(suffixes) / sizeof(*suffixes); s++) {
+                char fname[128];
+                snprintf(fname, sizeof(fname), "%s%s", names[j], suffixes[s]);
+                char *path = cli_join_path(data, fname);
+                char *text = ds_read_text(path);
+                free(path);
+                if (text) {
+                    parse_report_text(text, out);
+                    free(text);
+                    break;
+                }
             }
-            free(path);
         }
         free(ncbi);
         free(data);
@@ -460,13 +479,33 @@ static void parse_fasta_text(const char *text, const char *source, DsFastaList *
     free(seq);
 }
 
+static bool name_ends_with_ci(const char *name, const char *suffix) {
+    size_t n = strlen(name), m = strlen(suffix);
+    return m <= n && !strcasecmp(name + n - m, suffix);
+}
+
 static bool is_fasta_name(const char *name) {
     static const char *const exts[] = {".fna", ".faa", ".fasta", ".fa", ".ffn", ".fas"};
-    for (size_t i = 0; i < sizeof(exts) / sizeof(*exts); i++) {
-        size_t n = strlen(name), m = strlen(exts[i]);
-        if (m <= n && !strcasecmp(name + n - m, exts[i])) return true;
-    }
+    for (size_t i = 0; i < sizeof(exts) / sizeof(*exts); i++)
+        if (name_ends_with_ci(name, exts[i])) return true;
     return false;
+}
+
+/* On-disk FASTA files may carry a compression suffix (.gz/.zst/.zstd);
+   ds_read_text() decompresses by content. Zip entries keep the stricter
+   is_fasta_name() check since their contents are read raw from the archive. */
+static bool is_fasta_name_on_disk(const char *name) {
+    static const char *const comp_exts[] = {".gz", ".zst", ".zstd"};
+    for (size_t i = 0; i < sizeof(comp_exts) / sizeof(*comp_exts); i++) {
+        if (name_ends_with_ci(name, comp_exts[i])) {
+            char *stem = xstrdup(name);
+            stem[strlen(name) - strlen(comp_exts[i])] = '\0';
+            bool ok = is_fasta_name(stem);
+            free(stem);
+            return ok;
+        }
+    }
+    return is_fasta_name(name);
 }
 
 static void collect_fasta_files(const char *dir, DsFastaList *unused,
@@ -481,7 +520,7 @@ static void collect_fasta_files(const char *dir, DsFastaList *unused,
         struct stat st;
         if (lstat(full, &st) == 0) {
             if (S_ISDIR(st.st_mode)) collect_fasta_files(full, NULL, cb, ctx);
-            else if (S_ISREG(st.st_mode) && is_fasta_name(e->d_name)) cb(full, e->d_name, ctx);
+            else if (S_ISREG(st.st_mode) && is_fasta_name_on_disk(e->d_name)) cb(full, e->d_name, ctx);
         }
         free(full);
     }

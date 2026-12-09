@@ -32,17 +32,25 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libminizip-dev zlib1g-dev
+          sudo apt-get install -y libminizip-dev zlib1g-dev libzstd-dev
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install minizip zlib
+        run: brew install minizip zlib zstd
 
       - name: Build release tarball
         env:
           TARGET_OS: ${{ matrix.target_os }}
           TARGET_ARCH: ${{ matrix.target_arch }}
         run: make release
+
+      - name: Verify Linux binary does not require libminizip or libzstd
+        if: runner.os == 'Linux'
+        run: |
+          if ldd dist/*/bin/phorge | grep -qE 'libminizip|libzstd'; then
+            echo "error: release binary still links against libminizip or libzstd" >&2
+            exit 1
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

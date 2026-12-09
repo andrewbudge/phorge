@@ -223,14 +223,14 @@ static void print_help_to(FILE *stream, const char *cmd) {
     } else if (!strcmp(cmd, "harvest")) {
         fputs("Usage: phorge harvest DIR [-o OUTDIR] [--decompress] [--force]\n"
               "\n"
-              "Collect FASTA files (.fna/.faa/.fasta/.fa/.ffn/.fas, optionally .gz) from\n"
+              "Collect FASTA files (.fna/.faa/.fasta/.fa/.ffn/.fas, optionally .gz/.zst) from\n"
               "an unpacked dataset into one flat directory. Duplicate names are disambiguated\n"
               "with the parent directory name. A sorted manifest (output, source, bytes) is\n"
               "written to stdout.\n"
               "\n"
               "Options:\n"
               "  -o, --output DIR   Destination (default: DIR/fasta)\n"
-              "      --decompress   Decompress .gz inputs on copy\n"
+              "      --decompress   Decompress .gz/.zst inputs on copy\n"
               "      --force        Overwrite existing files\n"
               "  -h, --help         Print this help\n", stream);
     } else if (!strcmp(cmd, "report")) {

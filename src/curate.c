@@ -193,7 +193,9 @@ int cmd_curate(int argc, char **argv) {
         }
 
         char *stem, *ext;
-        stem_and_ext(files[f], &stem, &ext);
+        char *stripped = cli_strip_comp_suffix(files[f]);
+        stem_and_ext(stripped, &stem, &ext);
+        free(stripped);
         FILE *writer = stdout;
         if (outdir) {
             char path[1024];

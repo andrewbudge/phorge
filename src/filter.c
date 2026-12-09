@@ -115,13 +115,13 @@ int cmd_filter(int argc, char **argv) {
 
     CountMap loci_counts = {0};
     if (log_path) {
-        FILE *f = fopen(log_path, "rb");
-        if (!f) xdie("Could not open provenance TSV");
+        TextInput input;
+        if (text_input_open(log_path, &input) != 0) xdie("Could not open provenance TSV");
         char *line = NULL;
         size_t cap = 0;
         ssize_t nread;
         bool first = true;
-        while ((nread = getline(&line, &cap, f)) != -1) {
+        while ((nread = text_input_read_line(&input, &line, &cap)) != -1) {
             cli_strip_line_ending(line, &nread);
             if (first) { first = false; continue; }
             char *cols[64];
@@ -144,8 +144,11 @@ int cmd_filter(int argc, char **argv) {
             }
             map_set(&loci_counts, cols[0], count);
         }
+        if (text_input_error(&input))
+            xdie("Could not read provenance TSV: %s",
+                 input.kind == TEXT_INPUT_PLAIN ? strerror(errno) : phorge_last_error());
         free(line);
-        fclose(f);
+        text_input_close(&input);
     }
 
     size_t kept = 0;

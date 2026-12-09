@@ -242,8 +242,8 @@ static void parse_feature_block(const StrList *lines, GBRecord *rec) {
 }
 
 static void parse_genbank(const char *path, GBRecord **out, size_t *nout) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) xdie("could not open %s: %s", path, strerror(errno));
+    TextInput input;
+    if (text_input_open(path, &input) != 0) xdie("could not open %s: %s", path, phorge_last_error());
 
     GBRecord *records = NULL;
     size_t nrecords = 0;
@@ -255,7 +255,7 @@ static void parse_genbank(const char *path, GBRecord **out, size_t *nout) {
     size_t linecap = 0;
     ssize_t nread;
 
-    while ((nread = getline(&line, &linecap, fp)) != -1) {
+    while ((nread = text_input_read_line(&input, &line, &linecap)) != -1) {
         while (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r'))
             line[--nread] = '\0';
 
@@ -324,6 +324,9 @@ static void parse_genbank(const char *path, GBRecord **out, size_t *nout) {
             rec.seq[seq_len] = '\0';
         }
     }
+    if (text_input_error(&input))
+        xdie("could not read %s: %s", path,
+             input.kind == TEXT_INPUT_PLAIN ? strerror(errno) : phorge_last_error());
     if (feature_lines.len) parse_feature_block(&feature_lines, &rec);
     if (rec.seq || rec.nfeatures) {
         if (!rec.accession) rec.accession = xstrdup("");
@@ -332,7 +335,7 @@ static void parse_genbank(const char *path, GBRecord **out, size_t *nout) {
     }
     str_free(&feature_lines);
     free(line);
-    fclose(fp);
+    text_input_close(&input);
     *out = records;
     *nout = nrecords;
 }
