@@ -30,9 +30,9 @@ subcommands that need it.
 From a release tarball:
 
 ```bash
-curl -LO https://github.com/andrewbudge/phorge/releases/download/v0.8.0/phorge-0.8.0-linux-x86_64.tar.gz
-tar -xzf phorge-0.8.0-linux-x86_64.tar.gz
-cp phorge-0.8.0-linux-x86_64/bin/phorge ~/.local/bin/
+curl -LO https://github.com/andrewbudge/phorge/releases/download/v0.9.0/phorge-0.9.0-linux-x86_64.tar.gz
+tar -xzf phorge-0.9.0-linux-x86_64.tar.gz
+cp phorge-0.9.0-linux-x86_64/bin/phorge ~/.local/bin/
 ```
 
 Release assets are built for Linux x86_64, macOS x86_64 and macOS arm64.
